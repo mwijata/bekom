@@ -1,0 +1,125 @@
+version: "3.8"
+
+# Traffic path: browser -> client nginx (frontend)-> firewall on the host (appnet)-> app (backend)-> db
+
+services:
+  db:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_DB: bekom
+      POSTGRES_USER: bekom
+      POSTGRES_PASSWORD_FILE: /run/secrets/bekom_db_password
+    secrets:
+      - bekom_db_password
+    volumes:
+      - db_data:/var/lib/postgresql/data
+    networks:
+      - backend
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U bekom -d bekom"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    deploy:
+      replicas: 1
+      placement:
+        constraints:
+          - node.labels.bekom.db == true
+      restart_policy:
+        condition: on-failure
+
+  app:
+    image: ${BEKOM_BACKEND_IMAGE:-bekom-backend:latest}
+    environment:
+      DB_HOST: db
+      DB_PORT: "5432"
+      DB_NAME: bekom
+      DB_USER: bekom
+      DB_PASSWORD_FILE: /run/secrets/bekom_db_password
+      DB_SSLMODE: prefer
+      ADMIN_USERNAME: admin
+      ADMIN_PASSWORD_FILE: /run/secrets/bekom_admin_password
+      SESSION_TTL_MINUTES: "720"
+      MAX_FAILED_LOGINS: "5"
+      LOCKOUT_MINUTES: "15"
+    secrets:
+      - bekom_db_password
+      - bekom_admin_password
+    networks:
+      - appnet
+      - backend
+    deploy:
+      replicas: 2
+      placement:
+        constraints:
+          - node.labels.bekom.app == true
+      update_config:
+        order: start-first
+      restart_policy:
+        condition: on-failure
+
+  firewall:
+    image: ${BEKOM_FIREWALL_IMAGE:-bekom-firewall:latest}
+    environment:
+      FW_UPSTREAM: http://app:8000
+      FW_SQLI_ACTION: log                 # log | block
+      FW_XSS_ACTION: block                # log | block
+      FW_BF_WINDOW_SECONDS: "300"
+      FW_BF_ACCOUNT_THRESHOLD: "5"
+      FW_BF_IP_THRESHOLD: "10"
+      FW_BF_SPRAY_THRESHOLD: "5"
+      FW_BF_ALERT_COOLDOWN_SECONDS: "60"
+      FW_LOG_AUTH_FAILURES: "true"
+      FW_ACCESS_LOG: "false"
+      FW_LOG_FILE: /var/log/bekom-fw/events.jsonl
+    volumes:
+      - fw_logs:/var/log/bekom-fw
+    networks:
+      - frontend
+      - appnet
+    deploy:
+      replicas: 1                         # brute-force counters live in memory; keep one instance
+      placement:
+        constraints:
+          - node.labels.bekom.app == true # host-based: runs on the app server
+      restart_policy:
+        condition: on-failure
+
+  client:
+    image: ${BEKOM_FRONTEND_IMAGE:-bekom-frontend:latest}
+    environment:
+      APP_UPSTREAM: firewall:8080
+    ports:
+      - target: 80
+        published: ${BEKOM_PORT:-8080}
+        protocol: tcp
+        mode: host
+    networks:
+      - frontend
+    deploy:
+      replicas: 1
+      placement:
+        constraints:
+          - node.labels.bekom.client == true
+      restart_policy:
+        condition: on-failure
+
+networks:
+  frontend:          # client - firewall
+    driver: overlay
+  appnet:            # firewall - app
+    driver: overlay
+    internal: true
+  backend:           # app - db
+    driver: overlay
+    internal: true
+
+volumes:
+  db_data:
+  fw_logs:
+
+secrets:
+  bekom_db_password:
+    external: true
+  bekom_admin_password:
+    external: true
