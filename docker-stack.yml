@@ -3,16 +3,67 @@ version: "3.8"
 # Traffic path: browser -(HTTPS, TLS 1.3)-> client nginx (frontend)-> firewall on the host (appnet)-> app (backend)-> db
 
 services:
+  # Hardened database server (see DEPLOY-2VM.md, "Hardening serwera bazy danych"):
+  # TLS 1.3 only, pg_hba allows just bekom_app over TLS from the data-zone network,
+  # least-privilege app role, connection logging, non-root read-only container without capabilities.
   db:
     image: postgres:16-alpine
+    user: "70:70"                         # "postgres" user of the alpine image, never root
+    command:
+      - postgres
+      - -c
+      - ssl=on
+      - -c
+      - ssl_cert_file=/run/secrets/bekom_db_tls_cert
+      - -c
+      - ssl_key_file=/run/secrets/bekom_db_tls_key
+      - -c
+      - ssl_min_protocol_version=TLSv1.3
+      - -c
+      - hba_file=/etc/postgresql/pg_hba.conf
+      - -c
+      - password_encryption=scram-sha-256
+      - -c
+      - log_connections=on                # every accepted/refused connection lands in the log
     environment:
       POSTGRES_DB: bekom
-      POSTGRES_USER: bekom
+      POSTGRES_USER: bekom                # superuser: only via the local socket (pg_hba)
       POSTGRES_PASSWORD_FILE: /run/secrets/bekom_db_password
     secrets:
-      - bekom_db_password
+      - source: bekom_db_password
+        target: bekom_db_password
+        uid: "70"
+        gid: "70"
+        mode: 0400
+      - source: bekom_db_app_password
+        target: bekom_db_app_password
+        uid: "70"
+        gid: "70"
+        mode: 0400
+      - source: bekom_db_tls_cert
+        target: bekom_db_tls_cert
+        mode: 0444
+      - source: bekom_db_tls_key
+        target: bekom_db_tls_key
+        uid: "70"
+        gid: "70"
+        mode: 0400                        # PostgreSQL refuses keys readable by others
+    configs:
+      - source: bekom_pg_hba
+        target: /etc/postgresql/pg_hba.conf
+        mode: 0444
+      - source: bekom_db_init
+        target: /docker-entrypoint-initdb.d/10-app-role.sh
+        mode: 0555
+    read_only: true                       # root filesystem is read-only ...
+    cap_drop:
+      - ALL                               # ... and the process has no Linux capabilities
     volumes:
       - db_data:/var/lib/postgresql/data
+      - type: tmpfs                       # ... only data, socket dir and /tmp are writable
+        target: /var/run/postgresql
+      - type: tmpfs
+        target: /tmp
     networks:
       - backend
     healthcheck:
@@ -34,16 +85,18 @@ services:
       DB_HOST: db
       DB_PORT: "5432"
       DB_NAME: bekom
-      DB_USER: bekom
-      DB_PASSWORD_FILE: /run/secrets/bekom_db_password
-      DB_SSLMODE: prefer
+      DB_USER: bekom_app                  # least-privilege role, not the superuser
+      DB_PASSWORD_FILE: /run/secrets/bekom_db_app_password
+      DB_SSLMODE: verify-full             # TLS + certificate and host name ("db") verification
+      DB_SSLROOTCERT: /run/secrets/bekom_db_tls_cert
       ADMIN_USERNAME: admin
       ADMIN_PASSWORD_FILE: /run/secrets/bekom_admin_password
       SESSION_TTL_MINUTES: "720"
       MAX_FAILED_LOGINS: "5"
       LOCKOUT_MINUTES: "15"
     secrets:
-      - bekom_db_password
+      - bekom_db_app_password
+      - bekom_db_tls_cert
       - bekom_admin_password
     networks:
       - appnet
@@ -116,26 +169,52 @@ services:
       restart_policy:
         condition: on-failure
 
+# Fixed subnets (DMZ 10.10.10.0/24 and data zone 10.10.20.0/24 as in the architecture diagram);
+# pg_hba.conf only accepts the app from 10.10.20.0/24. Changing them requires "docker stack rm" first.
 networks:
-  frontend:          # client - firewall
+  frontend:          # client - firewall (DMZ)
     driver: overlay
+    ipam:
+      config:
+        - subnet: 10.10.10.0/24
   appnet:            # firewall - app
     driver: overlay
     internal: true
-  backend:           # app - db
+    ipam:
+      config:
+        - subnet: 10.10.11.0/24
+  backend:           # app - db (data zone)
     driver: overlay
     internal: true
+    ipam:
+      config:
+        - subnet: 10.10.20.0/24
 
 volumes:
   db_data:
   fw_logs:
 
 secrets:
-  bekom_db_password:
+  bekom_db_password:         # PostgreSQL superuser (used only inside the db container)
+    external: true
+  bekom_db_app_password:     # least-privilege application role bekom_app
+    external: true
+  bekom_db_tls_cert:         # TLS between app and db (CN/SAN "db")
+    external: true
+  bekom_db_tls_key:
     external: true
   bekom_admin_password:
     external: true
-  bekom_tls_cert:
+  bekom_tls_cert:            # HTTPS on the client nginx
     external: true
   bekom_tls_key:
     external: true
+
+# Swarm configs are immutable, so their names carry a content hash (set by deploy.sh).
+configs:
+  bekom_pg_hba:
+    name: bekom_pg_hba_${BEKOM_PG_HBA_VER:-v1}
+    file: ./db/pg_hba.conf
+  bekom_db_init:
+    name: bekom_db_init_${BEKOM_DB_INIT_VER:-v1}
+    file: ./db/initdb/10-app-role.sh

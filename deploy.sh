@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# Linux counterpart of deploy.ps1. Run on the swarm MANAGER (vm-app).
+# Deploys the bekom stack. Run on the swarm MANAGER (vm-app); on Windows deploy.ps1
+# runs this script inside WSL (single-host mode).
 #
 #   sudo ./deploy.sh                                  # single host: all tiers on this node
 #   sudo ./deploy.sh --db-node vm-db                  # two hosts: client+firewall+app here, db on vm-db
@@ -7,8 +8,9 @@
 #   sudo ./deploy.sh --remove [--purge]               # remove stack (and secrets / db volume)
 #
 # HTTPS (TLS 1.3 only) is served on --https-port (default 8443); --port (default 8080)
-# only redirects to HTTPS. On first run a self-signed certificate is generated and
-# stored as swarm secrets; its public part is saved to ./tls/bekom.crt for clients.
+# only redirects to HTTPS. On first run self-signed certificates (web + database) and
+# random database passwords are generated and stored as swarm secrets; the public part
+# of the web certificate is saved to ./tls/bekom.crt for clients.
 #
 # Without a registry the custom images (backend, firewall, frontend) exist only on
 # the node that built them, so every service that uses them is pinned to this node.
@@ -39,7 +41,7 @@ while [[ $# -gt 0 ]]; do
         --remove)         REMOVE=1; shift ;;
         --purge)          PURGE=1; shift ;;
         --https-port)     HTTPS_PORT="${2:-}"; shift 2 ;;
-        -h|--help)        sed -n '2,19p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+        -h|--help)        sed -n '2,21p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
         *) echo "Unknown option: $1" >&2; exit 1 ;;
     esac
 done
@@ -69,7 +71,9 @@ if (( REMOVE )); then
         done
         sleep 3
         docker volume rm "${STACK}_db_data" 2>/dev/null || true
-        docker secret rm bekom_db_password bekom_admin_password bekom_tls_cert bekom_tls_key 2>/dev/null || true
+        docker secret rm bekom_db_password bekom_db_app_password bekom_db_tls_cert bekom_db_tls_key \
+            bekom_admin_password bekom_tls_cert bekom_tls_key 2>/dev/null || true
+        for cfg in $(docker config ls -q --filter name=bekom_); do docker config rm "$cfg" >/dev/null 2>&1 || true; done
         rm -rf ./tls
         echo "The database volume lives on the db node. To wipe it there too run on vm-db:"
         echo "  sudo docker volume rm ${STACK}_db_data"
@@ -131,9 +135,9 @@ fi
 secret_exists() { docker secret inspect "$1" >/dev/null 2>&1; }
 
 step "Ensuring swarm secrets"
-if ! secret_exists bekom_db_password; then
-    random_secret 24 | docker secret create bekom_db_password - >/dev/null
-fi
+for name in bekom_db_password bekom_db_app_password; do
+    secret_exists "$name" || random_secret 24 | docker secret create "$name" - >/dev/null
+done
 ADMIN_CREATED=0
 ADMIN_GENERATED=0
 if ! secret_exists bekom_admin_password; then
@@ -146,38 +150,60 @@ if ! secret_exists bekom_admin_password; then
     ADMIN_CREATED=1
 fi
 
-# ---------------------------------------------------------------- TLS certificate
-# Self-signed leaf certificate (CA:FALSE, so even if trusted it cannot sign other certs).
-# The private key only exists as a swarm secret; the temp copy is deleted right away.
-if ! secret_exists bekom_tls_cert || ! secret_exists bekom_tls_key; then
+# ---------------------------------------------------------------- TLS certificates
+# Self-signed leaf certificates (CA:FALSE, so even if trusted they cannot sign other certs).
+# Private keys only exist as swarm secrets; the temporary copies are deleted right away.
+TLS_TMP="$(mktemp -d)"
+chmod 700 "$TLS_TMP"
+trap 'rm -rf "$TLS_TMP"' EXIT
+
+# make_cert CERT_SECRET KEY_SECRET CN SAN [PUBLIC_COPY]
+make_cert() {
+    if secret_exists "$1" && secret_exists "$2"; then return 0; fi
     command -v openssl >/dev/null 2>&1 || die "openssl is required (sudo apt install openssl)"
-    step "Generating self-signed TLS certificate (ECDSA P-256, valid 365 days)"
-    docker secret rm bekom_tls_cert bekom_tls_key >/dev/null 2>&1 || true
-    TLS_TMP="$(mktemp -d)"
-    chmod 700 "$TLS_TMP"
-    trap 'rm -rf "$TLS_TMP"' EXIT
-    SAN="DNS:localhost,DNS:bekom.local,DNS:$(hostname),IP:127.0.0.1"
-    [[ -n "$MY_IP" ]] && SAN+=",IP:$MY_IP"
+    step "Generating self-signed certificate CN=$3 (ECDSA P-256, valid 365 days)"
+    docker secret rm "$1" "$2" >/dev/null 2>&1 || true
     openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -days 365 \
-        -subj "/CN=bekom.local/O=BEKOM" \
-        -addext "subjectAltName=$SAN" \
+        -subj "/CN=$3/O=BEKOM" \
+        -addext "subjectAltName=$4" \
         -addext "basicConstraints=critical,CA:FALSE" \
         -addext "keyUsage=critical,digitalSignature" \
         -addext "extendedKeyUsage=serverAuth" \
-        -keyout "$TLS_TMP/key.pem" -out "$TLS_TMP/cert.pem" 2>/dev/null
-    docker secret create bekom_tls_cert "$TLS_TMP/cert.pem" >/dev/null
-    docker secret create bekom_tls_key "$TLS_TMP/key.pem" >/dev/null
-    mkdir -p ./tls
-    install -m 644 "$TLS_TMP/cert.pem" ./tls/bekom.crt
-    rm -rf "$TLS_TMP"
-    echo "   certificate SAN: $SAN"
-    echo "   public certificate saved to $(pwd)/tls/bekom.crt"
+        -keyout "$TLS_TMP/$2.pem" -out "$TLS_TMP/$1.pem" 2>/dev/null
+    docker secret create "$1" "$TLS_TMP/$1.pem" >/dev/null
+    docker secret create "$2" "$TLS_TMP/$2.pem" >/dev/null
+    echo "   SAN: $4"
+    if [[ -n "${5:-}" ]]; then
+        mkdir -p "$(dirname "$5")"
+        install -m 644 "$TLS_TMP/$1.pem" "$5"
+        echo "   public certificate saved to $(pwd)/$5"
+    fi
+    rm -f "$TLS_TMP/$1.pem" "$TLS_TMP/$2.pem"
+}
+
+# HTTPS for browsers (client nginx)
+WEB_SAN="DNS:localhost,DNS:bekom.local,DNS:$(hostname),IP:127.0.0.1"
+[[ -n "$MY_IP" ]] && WEB_SAN+=",IP:$MY_IP"
+make_cert bekom_tls_cert bekom_tls_key bekom.local "$WEB_SAN" tls/bekom.crt
+# TLS between app and PostgreSQL; the app verifies host name "db" (sslmode=verify-full)
+make_cert bekom_db_tls_cert bekom_db_tls_key db "DNS:db"
+
+# ---------------------------------------------------------------- database hardening checks
+# pg_hba.conf only accepts the app from the pinned data-zone subnet; an old stack whose
+# networks were created without fixed subnets has to be removed first.
+if docker network inspect "${STACK}_backend" >/dev/null 2>&1; then
+    subnet="$(docker network inspect -f '{{range .IPAM.Config}}{{.Subnet}}{{end}}' "${STACK}_backend")"
+    [[ "$subnet" == "10.10.20.0/24" ]] || die "Network ${STACK}_backend uses $subnet, expected 10.10.20.0/24.
+       Remove the old stack first: sudo ./deploy.sh --remove --purge   (and on vm-db: sudo docker volume rm ${STACK}_db_data)"
 fi
+BEKOM_PG_HBA_VER="$(sha256sum db/pg_hba.conf | cut -c1-12)"
+BEKOM_DB_INIT_VER="$(sha256sum db/initdb/10-app-role.sh | cut -c1-12)"
 
 # ---------------------------------------------------------------- deploy
 step "Deploying stack '$STACK'"
 BEKOM_BACKEND_IMAGE="$BACKEND_IMAGE" BEKOM_FIREWALL_IMAGE="$FIREWALL_IMAGE" \
 BEKOM_FRONTEND_IMAGE="$FRONTEND_IMAGE" BEKOM_PORT="$PORT" BEKOM_HTTPS_PORT="$HTTPS_PORT" \
+BEKOM_PG_HBA_VER="$BEKOM_PG_HBA_VER" BEKOM_DB_INIT_VER="$BEKOM_DB_INIT_VER" \
     docker stack deploy --prune --resolve-image never -c docker-stack.yml "$STACK"
 
 step "Waiting for services to converge (max 5 min)"

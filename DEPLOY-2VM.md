@@ -5,18 +5,22 @@ Docelowy układ (zgodnie z wymaganiem laba: warstwa aplikacji i warstwa danych n
 | VM | Rola w Swarmie | Kontenery |
 |---|---|---|
 | `vm-app` (10.0.2.10) | manager | `client` (nginx + frontend: HTTPS/TLS 1.3 na 8443, HTTP 8080 tylko przekierowuje), `firewall` (host-based WAF), `app` (FastAPI, 2 repliki) |
-| `vm-db` (10.0.2.11) | worker | `db` (PostgreSQL 16) |
+| `vm-db` (10.0.2.11) | worker | `db` (PostgreSQL 16, utwardzony: TLS 1.3, pg_hba, rola bez uprawnień superusera, kontener read-only bez root) |
 
-Ruch: przeglądarka →(HTTPS, TLS 1.3)→ `client` → `firewall` → `app` → `db`.
-Sieci overlay: `frontend` (client ↔ firewall), `appnet` (firewall ↔ app, internal), `backend` (app ↔ db, internal).
+Ruch: przeglądarka →(HTTPS, TLS 1.3)→ `client` → `firewall` → `app` →(TLS 1.3)→ `db`.
+Sieci overlay: `frontend` 10.10.10.0/24 (client ↔ firewall, DMZ), `appnet` 10.10.11.0/24 (firewall ↔ app, internal),
+`backend` 10.10.20.0/24 (app ↔ db, strefa danych, internal).
 Baza nie publikuje żadnego portu, więc jest osiągalna tylko z kontenera `app` przez sieć `backend`.
 
 Pliki:
 
 - `setup-node.sh` – instaluje Dockera i ustawia ufw (porty Swarma otwarte tylko dla drugiej VM),
-- `deploy.sh` – linuksowy odpowiednik `deploy.ps1` (etykiety węzłów, build, sekrety, certyfikat TLS, deploy, health check),
+- `deploy.sh` – etykiety węzłów, build, sekrety, certyfikaty TLS, deploy, health check (`deploy.ps1` uruchamia go w WSL),
 - `test-firewall.sh` – testy na vm-app: TLS 1.3, blokada telnetu (reguła + logi), rozmieszczenie na hostach, SQLi / XSS / brute force,
-- `test-telnet.sh` – próba zdalnego dostępu (telnet) do vm-app, uruchamiana z **innego** hosta (vm-db).
+- `test-telnet.sh` – próba zdalnego dostępu (telnet) do vm-app, uruchamiana z **innego** hosta (vm-db),
+- `harden-db-host.sh` – utwardzenie systemu vm-db (SSH, ufw, sysctl, Docker, aktualizacje),
+- `test-db-hardening.sh` – weryfikacja utwardzenia serwera bazy danych (na vm-db),
+- `db/pg_hba.conf`, `db/initdb/10-app-role.sh` – konfiguracja dostępu do PostgreSQL i rola aplikacji.
 
 ## 1. Dwie VM w VirtualBox (Windows)
 
@@ -132,6 +136,50 @@ scp -P 2222 user@127.0.0.1:~/bekom/tls/bekom.crt .
 Certyfikat ma `CA:FALSE`, więc nawet zaufany nie może podpisywać innych certyfikatów. Po projekcie warto go usunąć
 (`certmgr.msc` → Zaufane główne urzędy certyfikacji → `bekom.local`).
 
+## Hardening serwera bazy danych (vm-db)
+
+Wymaganie laba: utwardzanie **tylko** serwera baz danych. Dwie warstwy:
+
+**PostgreSQL (`docker-stack.yml`, `db/`)**
+
+| Zabezpieczenie | Jak | Po co |
+|---|---|---|
+| Szyfrowanie app ↔ db | `ssl=on`, `ssl_min_protocol_version=TLSv1.3`; aplikacja `sslmode=verify-full` (certyfikat CN/SAN `db`) | ruch między VM nie idzie otwartym tekstem, aplikacja weryfikuje, że rozmawia z prawdziwą bazą |
+| Kontrola dostępu | `db/pg_hba.conf`: tylko `hostssl bekom bekom_app 10.10.20.0/24 scram-sha-256`, reszta `reject` | bez TLS, z innej sieci, jako inny użytkownik – odmowa |
+| Najmniejsze uprawnienia | aplikacja łączy się jako `bekom_app` (NOSUPERUSER, NOCREATEDB, NOCREATEROLE, limit 40 połączeń), właściciel tylko swojej bazy; superuser `bekom` tylko lokalnie w kontenerze | SQL injection nie da np. `COPY ... TO PROGRAM` (wykonania poleceń na serwerze) |
+| Hasła | SCRAM-SHA-256, losowe, jako swarm secrets (pliki 0400 należące do uid 70) | brak haseł w kodzie i zmiennych środowiskowych |
+| Logi | `log_connections=on` | każde przyjęte i odrzucone połączenie w `docker logs` |
+| Kontener | `user: 70:70`, `read_only: true`, `cap_drop: [ALL]`, tmpfs na `/tmp` i `/var/run/postgresql`, port 5432 nie publikowany | włamanie do procesu bazy nie daje roota ani zapisu w systemie plików kontenera |
+
+**System vm-db (`harden-db-host.sh`)**: SSH bez logowania roota (3 próby, 30 s, bez przekierowań), ufw `limit` na SSH,
+sysctl (bez ICMP redirect / source routing, SYN cookies, logowanie martians, ukryte wskaźniki jądra), Docker
+`no-new-privileges` + rotacja logów, automatyczne aktualizacje bezpieczeństwa.
+
+### Wdrożenie (jednorazowo baza od zera – rola `bekom_app` powstaje przy inicjalizacji wolumenu)
+
+```bash
+# vm-app – usunięcie starego stacka (dane testowe, sekrety, konfiguracje)
+cd ~/bekom && git pull
+sudo ./deploy.sh --remove --purge
+# vm-db
+cd ~/bekom && git pull
+sudo docker volume rm bekom_db_data       # "volume is in use" → poczekać kilka sekund i powtórzyć
+sudo ./harden-db-host.sh                  # restartuje Dockera – dlatego przed deployem
+# vm-app – nowy stack (zapyta o hasło admina, wygeneruje nowe certyfikaty)
+sudo ./deploy.sh --db-node vm-db
+```
+
+### Weryfikacja
+
+```bash
+sudo ./test-firewall.sh --db-ip 10.0.2.11   # vm-app, sekcja 0e: połączenia z kontenera aplikacji do bazy
+sudo ./test-db-hardening.sh                 # vm-db: system, kontener, PostgreSQL, logi odrzuconych połączeń
+```
+
+Sekcja 0e na vm-app łączy się z bazą z wnętrza kontenera `app`: TLS 1.3 z weryfikacją certyfikatu – OK,
+bez szyfrowania / TLS 1.2 / jako superuser – odmowa (`pg_hba.conf rejects connection ...`). Te odmowy widać potem
+w sekcji 7 `test-db-hardening.sh` na vm-db.
+
 ## Aktualizacja działającego wdrożenia
 
 ```bash
@@ -146,4 +194,7 @@ sudo ./deploy.sh --db-node vm-db
 - **app nie łączy się z bazą** (`Database not ready` w `sudo docker service logs bekom_app`) – sieć overlay między VM: porty 7946/tcp+udp i 4789/udp w `sudo ufw status` na obu VM; na niektórych hypervisorach pomaga `sudo ethtool -K enp0s3 tx off` na obu VM.
 - **`secret not found: bekom_tls_cert`** – stack wdrażany starym skryptem; uruchomić `deploy.sh`, który tworzy sekrety.
 - **Nowy certyfikat** (np. inne IP) – `sudo docker stack rm bekom`, `sudo docker secret rm bekom_tls_cert bekom_tls_key`, potem `deploy.sh`.
+- **`Network bekom_backend uses ..., expected 10.10.20.0/24`** – stack sprzed hardeningu; `sudo ./deploy.sh --remove --purge` (+ `docker volume rm bekom_db_data` na vm-db).
+- **app: `password authentication failed for user "bekom_app"`** albo `role "bekom_app" does not exist` – wolumen bazy pochodzi ze starej wersji (skrypt roli działa tylko przy pustym wolumenie); usunąć wolumen na vm-db jak wyżej.
+- **db się restartuje** – `sudo docker logs $(sudo docker ps -aq -f name=bekom_db | head -1)` na vm-db.
 - **Reset wszystkiego** – na vm-app `sudo ./deploy.sh --remove --purge`, na vm-db `sudo docker volume rm bekom_db_data`.

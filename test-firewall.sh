@@ -95,7 +95,7 @@ if [[ -n "$DB_IP" ]]; then
     check "TCP $DB_IP:5432 from this machine" "closed" "$got"
 fi
 
-if [[ $EUID -eq 0 ]] && command -v ufw >/dev/null 2>&1; then
+if [[ $EUID -eq 0 ]] && command -v ufw >/dev/null 2>&1 && ufw status | grep -q "^Status: active"; then
     section "0d) Remote access: telnet (23/tcp) blocked on the app server"
     rule=$(ufw status | grep -E '^23/tcp +DENY' | head -1)
     check "ufw rule 23/tcp DENY (logged)" "yes" "$([[ -n "$rule" ]] && echo yes || echo no)"
@@ -104,6 +104,42 @@ if [[ $EUID -eq 0 ]] && command -v ufw >/dev/null 2>&1; then
     echo "        telnet attempts logged in the last hour: $(grep -c . <<<"$hits")"
     tail -3 <<<"$hits" | sed -nE 's/^(.{15}).*(SRC=[^ ]+) (DST=[^ ]+).*(DPT=23).*/        \1  \2 \3 \4/p'
     echo "        (generate attempts from vm-db with: ./test-telnet.sh <IP of vm-app>)"
+fi
+
+APP_CID=""
+(( USE_DOCKER )) && APP_CID=$(docker ps -q --filter "name=${STACK}_app" --filter status=running | head -1)
+if [[ -n "$APP_CID" ]]; then
+    section "0e) Database access from the application container (hardened db server)"
+    # Runs inside an app container: the only place on the backend network allowed to reach the db.
+    probe=$(docker exec -i "$APP_CID" python - 2>&1 <<'PY'
+import psycopg
+pw = open("/run/secrets/bekom_db_app_password").read().strip()
+ca = "/run/secrets/bekom_db_tls_cert"
+q = ("select s.version, r.rolsuper from pg_stat_ssl s join pg_roles r on r.rolname = current_user "
+     "where s.pid = pg_backend_pid()")
+def probe(label, **kw):
+    try:
+        with psycopg.connect(host="db", dbname="bekom", connect_timeout=5, **kw) as c:
+            ver, sup = c.execute(q).fetchone()
+            print(f"{label}|ok|{ver}|{sup}")
+    except Exception as e:
+        print(f"{label}|refused|{str(e).split('FATAL:')[-1].strip().splitlines()[-1][:110]}")
+probe("tls", user="bekom_app", password=pw, sslmode="verify-full", sslrootcert=ca)
+probe("plain", user="bekom_app", password=pw, sslmode="disable")
+probe("tls12", user="bekom_app", password=pw, sslmode="verify-full", sslrootcert=ca, ssl_max_protocol_version="TLSv1.2")
+probe("superuser", user="bekom", password="guess", sslmode="verify-full", sslrootcert=ca)
+PY
+)
+    field() { awk -F'|' -v l="$1" -v f="$2" '$1 == l {print $f}' <<<"$probe"; }
+    check "app -> db over TLS (cert + host name verified)" "ok" "$(field tls 2)"
+    check "negotiated protocol" "TLSv1.3" "$(field tls 3)"
+    check "app role bekom_app is not a superuser" "False" "$(field tls 4)"
+    check "unencrypted connection is refused" "refused" "$(field plain 2)"
+    echo "        $(field plain 3)"
+    check "TLS 1.2 connection is refused" "refused" "$(field tls12 2)"
+    check "superuser login over the network is refused" "refused" "$(field superuser 2)"
+    echo "        $(field superuser 3)"
+    grep -q '|' <<<"$probe" || echo "        probe output: $probe"
 fi
 
 section "1) SQL injection in POST: passes through (401 from app) and is LOGGED"
