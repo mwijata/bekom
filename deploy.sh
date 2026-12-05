@@ -206,15 +206,15 @@ BEKOM_FRONTEND_IMAGE="$FRONTEND_IMAGE" BEKOM_PORT="$PORT" BEKOM_HTTPS_PORT="$HTT
 BEKOM_PG_HBA_VER="$BEKOM_PG_HBA_VER" BEKOM_DB_INIT_VER="$BEKOM_DB_INIT_VER" \
     docker stack deploy --prune --resolve-image never -c docker-stack.yml "$STACK"
 
-step "Waiting for services to converge (max 5 min)"
-deadline=$(( $(date +%s) + 300 ))
+step "Waiting for services to converge (max 10 min, the first database initialisation is slow)"
+deadline=$(( $(date +%s) + 600 ))
 while :; do
     lines="$(docker stack services "$STACK" --format '{{.Name}} {{.Replicas}}' 2>/dev/null || true)"
     total=$(grep -c . <<<"$lines" || true)
     not_ready=$(awk '{split($2, r, "/"); if (r[1] != r[2]) n++} END {print n+0}' <<<"$lines")
     (( total >= 4 && not_ready == 0 )) && break
     if (( $(date +%s) > deadline )); then
-        warn "Services not ready after 5 minutes:"; echo "$lines"
+        warn "Services not ready after 10 minutes:"; echo "$lines"
         warn "Inspect: sudo docker service ps --no-trunc ${STACK}_app   (or ${STACK}_db)"
         break
     fi

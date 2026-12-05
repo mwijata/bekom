@@ -82,7 +82,7 @@ Przy pierwszym uruchomieniu skrypt pyta o hasło admina i generuje samopodpisany
 (ECDSA P-256, 365 dni, `CA:FALSE`). Klucz prywatny istnieje tylko jako swarm secret (`bekom_tls_key`, w kontenerze
 `/run/secrets/bekom_tls_key`, tryb 0400), publiczny certyfikat jest zapisywany w `tls/bekom.crt`.
 
-Pierwszy deploy może trwać ponad 5 minut – `vm-db` pobiera obraz Postgresa. Wynik:
+Pierwszy deploy może trwać kilka minut – `vm-db` pobiera obraz Postgresa i inicjalizuje bazę (deploy.sh czeka do 10 min). Wynik:
 
 ```
 bekom_client.1   -> vm-app
@@ -161,9 +161,11 @@ sysctl (bez ICMP redirect / source routing, SYN cookies, logowanie martians, ukr
 # vm-app – usunięcie starego stacka (dane testowe, sekrety, konfiguracje)
 cd ~/bekom && git pull
 sudo ./deploy.sh --remove --purge
-# vm-db
+# vm-db – poczekać, aż nie będzie żadnego kontenera bazy, dopiero wtedy usunąć wolumen
 cd ~/bekom && git pull
-sudo docker volume rm bekom_db_data       # "volume is in use" → poczekać kilka sekund i powtórzyć
+sudo docker ps -a -f name=bekom_db        # ma być pusto (stack rm usuwa kontenery po kilku sekundach)
+sudo docker volume rm bekom_db_data
+sudo docker volume ls | grep bekom        # ma być pusto
 sudo ./harden-db-host.sh                  # restartuje Dockera – dlatego przed deployem
 # vm-app – nowy stack (zapyta o hasło admina, wygeneruje nowe certyfikaty)
 sudo ./deploy.sh --db-node vm-db
@@ -196,5 +198,9 @@ sudo ./deploy.sh --db-node vm-db
 - **Nowy certyfikat** (np. inne IP) – `sudo docker stack rm bekom`, `sudo docker secret rm bekom_tls_cert bekom_tls_key`, potem `deploy.sh`.
 - **`Network bekom_backend uses ..., expected 10.10.20.0/24`** – stack sprzed hardeningu; `sudo ./deploy.sh --remove --purge` (+ `docker volume rm bekom_db_data` na vm-db).
 - **app: `password authentication failed for user "bekom_app"`** albo `role "bekom_app" does not exist` – wolumen bazy pochodzi ze starej wersji (skrypt roli działa tylko przy pustym wolumenie); usunąć wolumen na vm-db jak wyżej.
+- **`database "bekom" does not exist`, choć `\l` pokazuje bazę** albo w logach `pg_ctl: another server might be running` –
+  dwa procesy PostgreSQL pracowały naraz na tym samym wolumenie (Swarm uruchomił drugi kontener w trakcie powolnego
+  `initdb`) i katalog danych jest niespójny. Obecny stack ma `start_period: 10m` w healthchecku, więc to się nie powtórzy;
+  naprawa: reset bazy jak w „Wdrożenie” wyżej (wolumen od zera).
 - **db się restartuje** – `sudo docker logs $(sudo docker ps -aq -f name=bekom_db | head -1)` na vm-db.
 - **Reset wszystkiego** – na vm-app `sudo ./deploy.sh --remove --purge`, na vm-db `sudo docker volume rm bekom_db_data`.

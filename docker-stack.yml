@@ -29,6 +29,8 @@ services:
       POSTGRES_DB: bekom
       POSTGRES_USER: bekom                # superuser: only via the local socket (pg_hba)
       POSTGRES_PASSWORD_FILE: /run/secrets/bekom_db_password
+      # the on-disk pg_hba.conf (unused, hba_file wins) also gets SCRAM instead of "trust"
+      POSTGRES_INITDB_ARGS: "--auth-local=scram-sha-256 --auth-host=scram-sha-256"
     secrets:
       - source: bekom_db_password
         target: bekom_db_password
@@ -71,6 +73,11 @@ services:
       interval: 10s
       timeout: 5s
       retries: 5
+      # The first start runs initdb, which takes minutes on a small VM. Without a start period
+      # Swarm marks the task unhealthy mid-initdb and starts a second postgres on the SAME volume
+      # while the first is still alive - two postmasters on one data directory corrupt it.
+      start_period: 10m
+    stop_grace_period: 1m                 # time for a clean shutdown (checkpoint) before SIGKILL
     deploy:
       replicas: 1
       placement:
@@ -78,6 +85,7 @@ services:
           - node.labels.bekom.db == true
       restart_policy:
         condition: on-failure
+        delay: 10s                        # give a stopping postgres time to release the volume
 
   app:
     image: ${BEKOM_BACKEND_IMAGE:-bekom-backend:latest}

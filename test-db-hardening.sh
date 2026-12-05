@@ -67,20 +67,28 @@ check "NoNewPrivs" "1" "$(awk '/^NoNewPrivs/ {print $2}' <<<"$status")"
 check "5432 not published on the host" "no" "$(ss -tlnH | awk '{print $4}' | grep -qE '[:.]5432$' && echo yes || echo no)"
 
 section "6) PostgreSQL"
-sql() { docker exec "$CID" sh -c 'PGPASSWORD="$(cat /run/secrets/bekom_db_password)" psql -X -U "$POSTGRES_USER" -d "$POSTGRES_DB" -tA -F" | " -c "$1"' sh "$1" 2>&1; }
-check "ssl" "on" "$(sql 'show ssl')"
-check "ssl_min_protocol_version" "TLSv1.3" "$(sql 'show ssl_min_protocol_version')"
-check "password_encryption" "scram-sha-256" "$(sql 'show password_encryption')"
-check "log_connections" "on" "$(sql 'show log_connections')"
-check "hba_file" "/etc/postgresql/pg_hba.conf" "$(sql 'show hba_file')"
-check "bekom_app is superuser" "f" "$(sql "select rolsuper from pg_roles where rolname = 'bekom_app'")"
+# sql [DATABASE] QUERY - runs as the superuser over the container's local socket
+sql() {
+    local db='$POSTGRES_DB'; [[ $# -eq 2 ]] && { db="$1"; shift; }
+    docker exec "$CID" sh -c "PGPASSWORD=\"\$(cat /run/secrets/bekom_db_password)\" psql -X -U \"\$POSTGRES_USER\" -d \"$db\" -tA -F' | ' -c \"\$1\"" sh "$1" 2>&1 | cut -c1-120
+}
+dbs=$(sql postgres "select string_agg(datname, ',' order by datname) from pg_database where not datistemplate")
+check "app database bekom exists and accepts connections" "bekom" "$(sql 'select current_database()')"
+echo "        databases: $dbs"
+check "ssl" "on" "$(sql postgres 'show ssl')"
+check "ssl_min_protocol_version" "TLSv1.3" "$(sql postgres 'show ssl_min_protocol_version')"
+check "password_encryption" "scram-sha-256" "$(sql postgres 'show password_encryption')"
+check "log_connections" "on" "$(sql postgres 'show log_connections')"
+check "hba_file" "/etc/postgresql/pg_hba.conf" "$(sql postgres 'show hba_file')"
+check "bekom_app is superuser" "f" "$(sql postgres "select rolsuper from pg_roles where rolname = 'bekom_app'")"
 check "bekom_app owns the app database" "bekom_app" "$(sql "select pg_get_userbyid(datdba) from pg_database where datname = current_database()")"
 check "PUBLIC may not connect" "f" "$(sql "select has_database_privilege('public', current_database(), 'CONNECT')")"
 echo "        pg_hba rules (type | database | user | address | method):"
-sql "select type, array_to_string(database, ','), array_to_string(user_name, ','), coalesce(address || '/' || netmask, ''), auth_method from pg_hba_file_rules order by rule_number" | sed 's/^/          /'
+sql postgres "select type, array_to_string(database, ','), array_to_string(user_name, ','), coalesce(address || '/' || netmask, ''), auth_method from pg_hba_file_rules order by rule_number" | sed 's/^/          /'
 conns=$(sql "select count(*), count(*) filter (where s.ssl and s.version = 'TLSv1.3') from pg_stat_activity a join pg_stat_ssl s using (pid) where a.usename = 'bekom_app'")
 total=${conns%% |*}; tls=${conns##*| }
-check "app connections using TLS 1.3" "all ($total)" "$([[ "$total" == "$tls" && "$total" -gt 0 ]] && echo "all ($total)" || echo "$tls of $total")"
+if [[ "$total" =~ ^[0-9]+$ && "$total" -gt 0 && "$total" == "$tls" ]]; then got="all"; else got="$tls of $total"; fi
+check "app connections using TLS 1.3" "all" "$got"
 
 section "7) Connection log (refused attempts and accepted app logins, last hour)"
 docker logs --since 1h "$CID" 2>&1 | grep -E 'FATAL|connection authorized: user=bekom_app' | tail -6 | cut -c1-170 | sed 's/^/  /'
