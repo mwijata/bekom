@@ -97,7 +97,7 @@ fi
 
 if [[ $EUID -eq 0 ]] && command -v ufw >/dev/null 2>&1; then
     section "0d) Remote access: telnet (23/tcp) blocked on the app server"
-    rule=$(ufw status | grep -E '^23/tcp +DENY IN' | head -1)
+    rule=$(ufw status | grep -E '^23/tcp +DENY' | head -1)
     check "ufw rule 23/tcp DENY (logged)" "yes" "$([[ -n "$rule" ]] && echo yes || echo no)"
     [[ -n "$rule" ]] && echo "        $(tr -s ' ' <<<"$rule")"
     hits=$(journalctl -k --since "1 hour ago" --no-pager 2>/dev/null | grep 'UFW BLOCK' | grep ' DPT=23 ')
