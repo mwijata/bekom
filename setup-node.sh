@@ -11,6 +11,8 @@
 #   4789/udp  overlay network data (VXLAN)
 # Plus 22/tcp (SSH) on both nodes and the web ports on the app node
 # (8443/tcp HTTPS with TLS 1.3, 8080/tcp HTTP that only redirects to HTTPS).
+# On the app node telnet (23/tcp) is explicitly dropped and every attempt is logged
+# with the prefix "[UFW BLOCK]" (journalctl -k, /var/log/ufw.log).
 # Safe to re-run: existing ufw rules are skipped.
 set -euo pipefail
 
@@ -21,7 +23,7 @@ HTTPS_PORT=8443
 NEW_HOSTNAME=""
 
 usage() {
-    sed -n '2,14p' "$0" | sed 's/^# \{0,1\}//'
+    sed -n '2,16p' "$0" | sed 's/^# \{0,1\}//'
     echo "Options: --role app|db  --peer IP  [--web-port 8080]  [--https-port 8443]  [--hostname NAME]"
     exit 1
 }
@@ -67,9 +69,13 @@ step "Configuring ufw (default deny incoming)"
 command -v ufw >/dev/null 2>&1 || apt-get install -y -qq ufw
 ufw --force default deny incoming >/dev/null
 ufw --force default allow outgoing >/dev/null
+ufw logging low >/dev/null
 ufw allow 22/tcp comment 'SSH' >/dev/null
 
 if [[ "$ROLE" == "app" ]]; then
+    # Remote access block: telnet would already fall under "default deny", but an explicit
+    # rule documents the requirement and logs each attempt (DROP = the client just times out).
+    ufw deny log 23/tcp comment 'telnet blocked (remote access)' >/dev/null
     ufw allow from "$PEER" to any port 2377 proto tcp comment 'swarm mgmt from vm-db' >/dev/null
     ufw allow "$WEB_PORT"/tcp comment 'bekom http (redirect to https)' >/dev/null
     ufw allow "$HTTPS_PORT"/tcp comment 'bekom https (TLS 1.3)' >/dev/null

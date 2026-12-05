@@ -95,6 +95,17 @@ if [[ -n "$DB_IP" ]]; then
     check "TCP $DB_IP:5432 from this machine" "closed" "$got"
 fi
 
+if [[ $EUID -eq 0 ]] && command -v ufw >/dev/null 2>&1; then
+    section "0d) Remote access: telnet (23/tcp) blocked on the app server"
+    rule=$(ufw status | grep -E '^23/tcp +DENY IN' | head -1)
+    check "ufw rule 23/tcp DENY (logged)" "yes" "$([[ -n "$rule" ]] && echo yes || echo no)"
+    [[ -n "$rule" ]] && echo "        $(tr -s ' ' <<<"$rule")"
+    hits=$(journalctl -k --since "1 hour ago" --no-pager 2>/dev/null | grep 'UFW BLOCK' | grep ' DPT=23 ')
+    echo "        telnet attempts logged in the last hour: $(grep -c . <<<"$hits")"
+    tail -3 <<<"$hits" | sed -nE 's/^(.{15}).*(SRC=[^ ]+) (DST=[^ ]+).*(DPT=23).*/        \1  \2 \3 \4/p'
+    echo "        (generate attempts from vm-db with: ./test-telnet.sh <IP of vm-app>)"
+fi
+
 section "1) SQL injection in POST: passes through (401 from app) and is LOGGED"
 check "SQLi \"' ORDER BY 1--\" (example from the task)" "401" "$(login "admin' ORDER BY 1--" x)"
 check "SQLi UNION SELECT" "401" "$(login "x' UNION SELECT 1,2--" x)"
@@ -113,8 +124,8 @@ for i in 1 2 3 4 5 6; do code=$(login "spray-user-$i" 'Winter2026!'); done
 check "Password spraying (6 accounts)" "401" "$code"
 
 if (( USE_DOCKER )); then
-    section "Firewall events (last 25)"
-    docker service logs --raw --tail 25 "${STACK}_firewall" 2>&1
+    section "Firewall events (last 2 minutes)"
+    docker service logs --raw --since 2m "${STACK}_firewall" 2>&1 | grep '^{' | tail -40
 fi
 
 printf '\n%d passed, %d failed\n' "$PASS" "$FAIL"

@@ -15,7 +15,8 @@ Pliki:
 
 - `setup-node.sh` – instaluje Dockera i ustawia ufw (porty Swarma otwarte tylko dla drugiej VM),
 - `deploy.sh` – linuksowy odpowiednik `deploy.ps1` (etykiety węzłów, build, sekrety, certyfikat TLS, deploy, health check),
-- `test-firewall.sh` – testy: TLS 1.3, rozmieszczenie na hostach, SQLi / XSS / brute force.
+- `test-firewall.sh` – testy na vm-app: TLS 1.3, blokada telnetu (reguła + logi), rozmieszczenie na hostach, SQLi / XSS / brute force,
+- `test-telnet.sh` – próba zdalnego dostępu (telnet) do vm-app, uruchamiana z **innego** hosta (vm-db).
 
 ## 1. Dwie VM w VirtualBox (Windows)
 
@@ -94,8 +95,28 @@ sudo ./test-firewall.sh --db-ip 10.0.2.11 | tee ~/test-results.txt
 ```
 
 Sprawdza: TLS 1.3 działa, TLS 1.2 jest odrzucany, HTTP zwraca tylko 301 na HTTPS, nagłówek HSTS,
-`db` na innym hoście niż `app`, zamknięty port 5432, SQLi w POST → logowane, XSS w GET → 403, brute force → logowany.
+reguła blokująca telnet + zalogowane próby, `db` na innym hoście niż `app`, zamknięty port 5432,
+SQLi w POST → logowane, XSS w GET → 403, brute force → logowany.
 Zdarzenia WAF: `sudo docker service logs --raw bekom_firewall`.
+
+### Blokada telnetu (zdalnego dostępu) do serwera aplikacyjnego
+
+`setup-node.sh --role app` dodaje regułę `ufw deny log 23/tcp`: pakiety na port 23 są odrzucane (DROP – klient
+dostaje timeout, nie dowiaduje się nawet, czy port istnieje), a każda próba nowego połączenia jest logowana
+z prefiksem `[UFW BLOCK]` (limit 3/min, żeby atak nie zapchał logów). Na serwerze nie ma też żadnej usługi telnet.
+
+Test **z vm-db** (z samego vm-app ruch idzie przez loopback i nie przechodzi przez firewall):
+
+```bash
+./test-telnet.sh 10.0.2.10          # 23/tcp → filtered (zablokowany), 8443/tcp → open
+```
+
+Logi na vm-app:
+
+```bash
+sudo journalctl -k --since "10 min ago" | grep 'DPT=23 '     # albo: sudo grep 'DPT=23 ' /var/log/ufw.log
+# ... [UFW BLOCK] IN=enp0s3 ... SRC=10.0.2.11 DST=10.0.2.10 ... PROTO=TCP ... DPT=23 ... SYN
+```
 
 Z Windowsa: **`https://127.0.0.1:8443`** (przeglądarka ostrzeże o samopodpisanym certyfikacie).
 Celowo IP, a nie `localhost`: serwer wysyła nagłówek HSTS, a przeglądarki nie zapamiętują HSTS dla adresów IP –
@@ -115,7 +136,7 @@ Certyfikat ma `CA:FALSE`, więc nawet zaufany nie może podpisywać innych certy
 
 ```bash
 cd ~/bekom && git fetch && git reset --hard origin/linux-2vm-deploy && chmod +x *.sh
-sudo ./setup-node.sh --role app --peer 10.0.2.11     # tylko vm-app, jeśli doszły nowe porty
+sudo ./setup-node.sh --role app --peer 10.0.2.11     # tylko vm-app, jeśli doszły nowe reguły ufw
 sudo ./deploy.sh --db-node vm-db
 ```
 
