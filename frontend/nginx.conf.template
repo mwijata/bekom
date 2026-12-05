@@ -1,8 +1,32 @@
+# Plain HTTP carries no application traffic: every request is redirected to HTTPS.
 server {
     listen 80;
     server_name _;
+
+    location / {
+        return 301 https://$host:${HTTPS_PUBLIC_PORT}$request_uri;
+    }
+}
+
+server {
+    listen 443 ssl;
+    server_name _;
     root /usr/share/nginx/html;
     index index.html;
+
+    # TLS 1.3 only. Its cipher suites are fixed AEAD suites
+    # (TLS_AES_256_GCM_SHA384, TLS_CHACHA20_POLY1305_SHA256, TLS_AES_128_GCM_SHA256)
+    # and every key exchange is ephemeral (forward secrecy).
+    ssl_protocols       TLSv1.3;
+    ssl_certificate     ${TLS_CERT_FILE};
+    ssl_certificate_key ${TLS_KEY_FILE};
+    ssl_session_cache   shared:bekom_tls:10m;
+    ssl_session_timeout 1h;
+    ssl_session_tickets off;
+
+    server_tokens off;
+    add_header Strict-Transport-Security "max-age=31536000" always;
+    add_header X-Content-Type-Options "nosniff" always;
 
     # Docker's embedded DNS; resolve the app tier lazily so nginx starts even if app is down
     resolver ${NGINX_RESOLVER} valid=10s ipv6=off;
