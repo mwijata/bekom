@@ -1,6 +1,6 @@
 version: "3.8"
 
-# Traffic path: browser -> client nginx (frontend)-> firewall on the host (appnet)-> app (backend)-> db
+# Traffic path: browser -(HTTPS, TLS 1.3)-> client nginx (frontend)-> firewall on the host (appnet)-> app (backend)-> db
 
 services:
   db:
@@ -89,9 +89,21 @@ services:
     image: ${BEKOM_FRONTEND_IMAGE:-bekom-frontend:latest}
     environment:
       APP_UPSTREAM: firewall:8080
+      HTTPS_PUBLIC_PORT: ${BEKOM_HTTPS_PORT:-8443}   # used in the HTTP -> HTTPS redirect
+    secrets:
+      - source: bekom_tls_cert
+        target: bekom_tls_cert
+        mode: 0444
+      - source: bekom_tls_key
+        target: bekom_tls_key
+        mode: 0400                        # readable only by root (nginx master process)
     ports:
-      - target: 80
+      - target: 80                        # HTTP: redirect only
         published: ${BEKOM_PORT:-8080}
+        protocol: tcp
+        mode: host
+      - target: 443                       # HTTPS, TLS 1.3 only
+        published: ${BEKOM_HTTPS_PORT:-8443}
         protocol: tcp
         mode: host
     networks:
@@ -122,4 +134,8 @@ secrets:
   bekom_db_password:
     external: true
   bekom_admin_password:
+    external: true
+  bekom_tls_cert:
+    external: true
+  bekom_tls_key:
     external: true

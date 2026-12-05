@@ -3,17 +3,23 @@
 # docker checks), or from any Linux machine with --no-docker.
 #
 #   sudo ./test-firewall.sh
-#   sudo ./test-firewall.sh --url http://192.168.1.20:8080 --db-ip 192.168.1.21
-#   ./test-firewall.sh --url http://192.168.1.20:8080 --no-docker
+#   sudo ./test-firewall.sh --db-ip 10.0.2.11
+#   ./test-firewall.sh --url https://10.0.2.10:8443 --http-url http://10.0.2.10:8080 --no-docker
+#
+# The server certificate is verified against ./tls/bekom.crt (written by deploy.sh);
+# without that file the TLS checks still run but certificate verification is skipped.
 set -uo pipefail
+cd "$(dirname "$(readlink -f "$0")")" || exit 1
 
-URL="http://localhost:8080"
+URL="https://localhost:8443"
+HTTP_URL="http://localhost:8080"
 STACK=bekom
 DB_IP=""
 USE_DOCKER=1
 while [[ $# -gt 0 ]]; do
     case "$1" in
         --url)       URL="${2%/}"; shift 2 ;;
+        --http-url)  HTTP_URL="${2%/}"; shift 2 ;;
         --stack)     STACK="$2"; shift 2 ;;
         --db-ip)     DB_IP="$2"; shift 2 ;;
         --no-docker) USE_DOCKER=0; shift ;;
@@ -21,25 +27,55 @@ while [[ $# -gt 0 ]]; do
     esac
 done
 
+command -v python3 >/dev/null || { echo "python3 is required" >&2; exit 1; }
+command -v openssl >/dev/null || { echo "openssl is required" >&2; exit 1; }
+
+CERT=./tls/bekom.crt
+if [[ -f "$CERT" ]]; then CURL_TLS=(--cacert "$CERT"); else CURL_TLS=(-k); fi
+HOSTPORT=$(python3 -c 'import sys, urllib.parse as u; p = u.urlsplit(sys.argv[1]); print(f"{p.hostname}:{p.port or 443}")' "$URL")
+SNI=${HOSTPORT%:*}
+
 PASS=0; FAIL=0
 section() { printf '\n\033[36m%s\033[0m\n' "$*"; }
-check() {   # check NAME "expected codes" got
-    if [[ " $2 " == *" $3 "* ]]; then printf '  \033[32mPASS\033[0m  %-45s expected %-8s got %s\n' "$1" "$2" "$3"; ((PASS++))
-    else printf '  \033[31mFAIL\033[0m  %-45s expected %-8s got %s\n' "$1" "$2" "$3"; ((FAIL++)); fi
+check() {   # check NAME "expected values" got
+    if [[ " $2 " == *" $3 "* ]]; then printf '  \033[32mPASS\033[0m  %-47s expected %-8s got %s\n' "$1" "$2" "$3"; ((PASS++))
+    else printf '  \033[31mFAIL\033[0m  %-47s expected %-8s got %s\n' "$1" "$2" "$3"; ((FAIL++)); fi
 }
 urlenc() { python3 -c 'import sys, urllib.parse; print(urllib.parse.quote(sys.argv[1], safe=""))' "$1"; }
 login() {   # login USER PASS -> HTTP status
     python3 -c 'import json, sys; print(json.dumps({"username": sys.argv[1], "password": sys.argv[2]}))' "$1" "$2" |
-        curl -s -o /dev/null -w '%{http_code}' --max-time 10 -H 'Content-Type: application/json' \
-             --data-binary @- "$URL/api/auth/login"
+        curl -s "${CURL_TLS[@]}" -o /dev/null -w '%{http_code}' --max-time 10 \
+             -H 'Content-Type: application/json' --data-binary @- "$URL/api/auth/login"
 }
-get() { curl -s -o /dev/null -w '%{http_code}' --max-time 10 "$URL$1"; }
+get() { curl -s "${CURL_TLS[@]}" -o /dev/null -w '%{http_code}' --max-time 10 "$URL$1"; }
+handshake() {   # handshake -tls1_3|-tls1_2 -> "ok <protocol> <cipher>" or "refused"
+    local out
+    # Success prints e.g. "New, TLSv1.3, Cipher is TLS_AES_256_GCM_SHA384"; failure "New, (NONE), Cipher is (NONE)"
+    out=$(openssl s_client -connect "$HOSTPORT" -servername "$SNI" "$1" </dev/null 2>/dev/null |
+          sed -n 's/^New, \(TLSv[0-9.]*\), Cipher is \([A-Z0-9_-]*\)$/\1 \2/p' | head -1)
+    if [[ -n "$out" ]]; then echo "ok $out"; else echo refused; fi
+}
 
-command -v python3 >/dev/null || { echo "python3 is required" >&2; exit 1; }
-
-section "0) Service is up"
+section "0) Service is up (over HTTPS)"
 check "GET /api/health" "200" "$(get /api/health)"
-curl -s --max-time 5 "$URL/api/health"; echo
+curl -s "${CURL_TLS[@]}" --max-time 5 "$URL/api/health"; echo
+
+section "0a) TLS 1.3 on the application server ($HOSTPORT)"
+r13=$(handshake -tls1_3)
+check "TLS 1.3 handshake" "ok" "${r13%% *}"
+[[ "$r13" == ok* ]] && echo "        negotiated: ${r13#ok }"
+check "TLS 1.2 handshake is refused" "refused" "$(handshake -tls1_2 | cut -d' ' -f1)"
+if [[ -f "$CERT" ]]; then
+    v=$(curl -s --cacert "$CERT" -o /dev/null -w '%{ssl_verify_result}' --max-time 5 "$URL/api/health")
+    check "Certificate verifies against tls/bekom.crt" "0" "$v"
+    openssl x509 -in "$CERT" -noout -subject -enddate -ext subjectAltName 2>/dev/null | sed 's/^/        /'
+fi
+redir=$(curl -s -o /dev/null -w '%{http_code} %{redirect_url}' --max-time 5 "$HTTP_URL/api/health")
+check "Plain HTTP answers only with a redirect" "301" "${redir%% *}"
+check "Redirect target uses https://" "yes" "$([[ "${redir#* }" == https://* ]] && echo yes || echo no)"
+echo "        $HTTP_URL/api/health -> ${redir#* }"
+hsts=$(curl -s "${CURL_TLS[@]}" -D - -o /dev/null --max-time 5 "$URL/api/health" | grep -ci '^strict-transport-security:')
+check "HSTS header present" "1" "$hsts"
 
 if (( USE_DOCKER )); then
     section "0b) Two-host placement (app tier and data tier on different VMs)"

@@ -3,8 +3,12 @@
 #
 #   sudo ./deploy.sh                                  # single host: all tiers on this node
 #   sudo ./deploy.sh --db-node vm-db                  # two hosts: client+firewall+app here, db on vm-db
-#   sudo ./deploy.sh --db-node vm-db --port 9090
+#   sudo ./deploy.sh --db-node vm-db --https-port 8443 --port 8080
 #   sudo ./deploy.sh --remove [--purge]               # remove stack (and secrets / db volume)
+#
+# HTTPS (TLS 1.3 only) is served on --https-port (default 8443); --port (default 8080)
+# only redirects to HTTPS. On first run a self-signed certificate is generated and
+# stored as swarm secrets; its public part is saved to ./tls/bekom.crt for clients.
 #
 # Without a registry the custom images (backend, firewall, frontend) exist only on
 # the node that built them, so every service that uses them is pinned to this node.
@@ -17,6 +21,7 @@ cd "$(dirname "$(readlink -f "$0")")"
 
 STACK=bekom
 PORT=8080
+HTTPS_PORT=8443
 DB_NODE=""
 TAG="$(date +%Y%m%d-%H%M%S)"
 SKIP_BUILD=0
@@ -33,11 +38,15 @@ while [[ $# -gt 0 ]]; do
         --skip-build)     SKIP_BUILD=1; TAG=latest; shift ;;
         --remove)         REMOVE=1; shift ;;
         --purge)          PURGE=1; shift ;;
-        -h|--help)        sed -n '2,15p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+        --https-port)     HTTPS_PORT="${2:-}"; shift 2 ;;
+        -h|--help)        sed -n '2,19p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
         *) echo "Unknown option: $1" >&2; exit 1 ;;
     esac
 done
-[[ "$PORT" =~ ^[0-9]+$ ]] && (( PORT >= 1 && PORT <= 65535 )) || { echo "Invalid --port" >&2; exit 1; }
+for p in "$PORT" "$HTTPS_PORT"; do
+    [[ "$p" =~ ^[0-9]+$ ]] && (( p >= 1 && p <= 65535 )) || { echo "Invalid port: $p" >&2; exit 1; }
+done
+[[ "$PORT" != "$HTTPS_PORT" ]] || { echo "--port and --https-port must differ" >&2; exit 1; }
 
 step() { printf '\033[36m==> %s\033[0m\n' "$*"; }
 warn() { printf '\033[33mWARNING: %s\033[0m\n' "$*" >&2; }
@@ -46,6 +55,7 @@ die()  { printf '\033[31mERROR: %s\033[0m\n' "$*" >&2; exit 1; }
 docker info >/dev/null 2>&1 || die "Docker is not reachable. Run with sudo, or run setup-node.sh first."
 
 random_secret() { head -c "${1:-24}" /dev/urandom | base64 | tr -d '+/=\n'; }
+MY_IP="$(ip -4 route get 1.1.1.1 2>/dev/null | awk '{for (i=1;i<=NF;i++) if ($i=="src") {print $(i+1); exit}}')"
 
 # ---------------------------------------------------------------- remove
 if (( REMOVE )); then
@@ -59,7 +69,8 @@ if (( REMOVE )); then
         done
         sleep 3
         docker volume rm "${STACK}_db_data" 2>/dev/null || true
-        docker secret rm bekom_db_password bekom_admin_password 2>/dev/null || true
+        docker secret rm bekom_db_password bekom_admin_password bekom_tls_cert bekom_tls_key 2>/dev/null || true
+        rm -rf ./tls
         echo "The database volume lives on the db node. To wipe it there too run on vm-db:"
         echo "  sudo docker volume rm ${STACK}_db_data"
     fi
@@ -135,10 +146,38 @@ if ! secret_exists bekom_admin_password; then
     ADMIN_CREATED=1
 fi
 
+# ---------------------------------------------------------------- TLS certificate
+# Self-signed leaf certificate (CA:FALSE, so even if trusted it cannot sign other certs).
+# The private key only exists as a swarm secret; the temp copy is deleted right away.
+if ! secret_exists bekom_tls_cert || ! secret_exists bekom_tls_key; then
+    command -v openssl >/dev/null 2>&1 || die "openssl is required (sudo apt install openssl)"
+    step "Generating self-signed TLS certificate (ECDSA P-256, valid 365 days)"
+    docker secret rm bekom_tls_cert bekom_tls_key >/dev/null 2>&1 || true
+    TLS_TMP="$(mktemp -d)"
+    chmod 700 "$TLS_TMP"
+    trap 'rm -rf "$TLS_TMP"' EXIT
+    SAN="DNS:localhost,DNS:bekom.local,DNS:$(hostname),IP:127.0.0.1"
+    [[ -n "$MY_IP" ]] && SAN+=",IP:$MY_IP"
+    openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -days 365 \
+        -subj "/CN=bekom.local/O=BEKOM" \
+        -addext "subjectAltName=$SAN" \
+        -addext "basicConstraints=critical,CA:FALSE" \
+        -addext "keyUsage=critical,digitalSignature" \
+        -addext "extendedKeyUsage=serverAuth" \
+        -keyout "$TLS_TMP/key.pem" -out "$TLS_TMP/cert.pem" 2>/dev/null
+    docker secret create bekom_tls_cert "$TLS_TMP/cert.pem" >/dev/null
+    docker secret create bekom_tls_key "$TLS_TMP/key.pem" >/dev/null
+    mkdir -p ./tls
+    install -m 644 "$TLS_TMP/cert.pem" ./tls/bekom.crt
+    rm -rf "$TLS_TMP"
+    echo "   certificate SAN: $SAN"
+    echo "   public certificate saved to $(pwd)/tls/bekom.crt"
+fi
+
 # ---------------------------------------------------------------- deploy
 step "Deploying stack '$STACK'"
 BEKOM_BACKEND_IMAGE="$BACKEND_IMAGE" BEKOM_FIREWALL_IMAGE="$FIREWALL_IMAGE" \
-BEKOM_FRONTEND_IMAGE="$FRONTEND_IMAGE" BEKOM_PORT="$PORT" \
+BEKOM_FRONTEND_IMAGE="$FRONTEND_IMAGE" BEKOM_PORT="$PORT" BEKOM_HTTPS_PORT="$HTTPS_PORT" \
     docker stack deploy --prune --resolve-image never -c docker-stack.yml "$STACK"
 
 step "Waiting for services to converge (max 5 min)"
@@ -157,10 +196,11 @@ while :; do
     sleep 5
 done
 
-URL="http://localhost:$PORT"
+URL="https://localhost:$HTTPS_PORT"
+if [[ -f ./tls/bekom.crt ]]; then CURL_TLS=(--cacert ./tls/bekom.crt); else CURL_TLS=(-k); fi
 healthy=0
 for _ in $(seq 12); do
-    if h="$(curl -fsS --max-time 5 "$URL/api/health" 2>/dev/null)"; then
+    if h="$(curl -fsS --max-time 5 "${CURL_TLS[@]}" "$URL/api/health" 2>/dev/null)"; then
         echo "   health: $h"
         grep -q '"db":"ok"' <<<"$h" && { healthy=1; break; }
     fi
@@ -173,8 +213,8 @@ step "Where each container runs"
 docker stack ps "$STACK" --filter desired-state=running --format '   {{.Name}} -> {{.Node}}  ({{.CurrentState}})'
 echo
 if (( healthy )); then
-    MY_IP="$(ip -4 route get 1.1.1.1 2>/dev/null | awk '{for (i=1;i<=NF;i++) if ($i=="src") {print $(i+1); exit}}')"
-    printf '\033[32mbekom is running at http://%s:%s\033[0m\n' "${MY_IP:-localhost}" "$PORT"
+    printf '\033[32mbekom is running at https://%s:%s  (TLS 1.3; http://...:%s redirects there)\033[0m\n' \
+        "${MY_IP:-localhost}" "$HTTPS_PORT" "$PORT"
 else
     warn "Health check did not pass yet. Logs: sudo docker service logs ${STACK}_app"
 fi

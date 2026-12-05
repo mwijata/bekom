@@ -1,6 +1,6 @@
 # Script sends sample attacks and shows what the firewall logged
 param(
-    [string]$BaseUrl = "http://localhost:8080",
+    [string]$BaseUrl = "https://localhost:8443",
     [string]$Distro = "Ubuntu",
     [string]$StackName = "bekom"
 )
@@ -8,11 +8,21 @@ param(
 $ErrorActionPreference = "Stop"
 $results = New-Object System.Collections.Generic.List[object]
 
+# Self-signed certificate: skip validation for these test requests only.
+# TLS 1.3 from Windows PowerShell 5.1 needs Windows 11 / Server 2022.
+$tlsArgs = @{}
+if ($PSVersionTable.PSVersion.Major -ge 6) {
+    $tlsArgs.SkipCertificateCheck = $true
+} else {
+    [System.Net.ServicePointManager]::ServerCertificateValidationCallback = { $true }
+    [System.Net.ServicePointManager]::SecurityProtocol = [System.Net.SecurityProtocolType]::Tls13
+}
+
 function Send-Request {
     param([string]$Method, [string]$Path, [hashtable]$Body)
     $req = @{ Uri = "$BaseUrl$Path"; Method = $Method; UseBasicParsing = $true; TimeoutSec = 10 }
     if ($Body) { $req.Body = ($Body | ConvertTo-Json -Compress); $req.ContentType = "application/json" }
-    try { return [int](Invoke-WebRequest @req).StatusCode }
+    try { return [int](Invoke-WebRequest @req @tlsArgs).StatusCode }
     catch {
         if ($_.Exception.Response) { return [int]$_.Exception.Response.StatusCode }
         throw

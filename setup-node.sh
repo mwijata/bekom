@@ -9,17 +9,20 @@
 #   2377/tcp  swarm management   (manager only, i.e. role=app)
 #   7946/tcp+udp  node discovery
 #   4789/udp  overlay network data (VXLAN)
-# Plus 22/tcp (SSH) on both nodes and the public web port on the app node.
+# Plus 22/tcp (SSH) on both nodes and the web ports on the app node
+# (8443/tcp HTTPS with TLS 1.3, 8080/tcp HTTP that only redirects to HTTPS).
+# Safe to re-run: existing ufw rules are skipped.
 set -euo pipefail
 
 ROLE=""
 PEER=""
 WEB_PORT=8080
+HTTPS_PORT=8443
 NEW_HOSTNAME=""
 
 usage() {
-    sed -n '2,13p' "$0" | sed 's/^# \{0,1\}//'
-    echo "Options: --role app|db  --peer IP  [--web-port 8080]  [--hostname NAME]"
+    sed -n '2,14p' "$0" | sed 's/^# \{0,1\}//'
+    echo "Options: --role app|db  --peer IP  [--web-port 8080]  [--https-port 8443]  [--hostname NAME]"
     exit 1
 }
 
@@ -28,6 +31,7 @@ while [[ $# -gt 0 ]]; do
         --role)     ROLE="${2:-}"; shift 2 ;;
         --peer)     PEER="${2:-}"; shift 2 ;;
         --web-port) WEB_PORT="${2:-}"; shift 2 ;;
+        --https-port) HTTPS_PORT="${2:-}"; shift 2 ;;
         --hostname) NEW_HOSTNAME="${2:-}"; shift 2 ;;
         -h|--help)  usage ;;
         *) echo "Unknown option: $1" >&2; usage ;;
@@ -37,7 +41,9 @@ done
 [[ $EUID -eq 0 ]] || { echo "Run as root (sudo)." >&2; exit 1; }
 [[ "$ROLE" == "app" || "$ROLE" == "db" ]] || { echo "--role must be 'app' or 'db'" >&2; usage; }
 [[ "$PEER" =~ ^[0-9]{1,3}(\.[0-9]{1,3}){3}$ ]] || { echo "--peer must be an IPv4 address" >&2; usage; }
-[[ "$WEB_PORT" =~ ^[0-9]+$ ]] && (( WEB_PORT >= 1 && WEB_PORT <= 65535 )) || { echo "Invalid --web-port" >&2; exit 1; }
+for p in "$WEB_PORT" "$HTTPS_PORT"; do
+    [[ "$p" =~ ^[0-9]+$ ]] && (( p >= 1 && p <= 65535 )) || { echo "Invalid port: $p" >&2; exit 1; }
+done
 
 step() { printf '\033[36m==> %s\033[0m\n' "$*"; }
 
@@ -65,7 +71,8 @@ ufw allow 22/tcp comment 'SSH' >/dev/null
 
 if [[ "$ROLE" == "app" ]]; then
     ufw allow from "$PEER" to any port 2377 proto tcp comment 'swarm mgmt from vm-db' >/dev/null
-    ufw allow "$WEB_PORT"/tcp comment 'bekom web' >/dev/null
+    ufw allow "$WEB_PORT"/tcp comment 'bekom http (redirect to https)' >/dev/null
+    ufw allow "$HTTPS_PORT"/tcp comment 'bekom https (TLS 1.3)' >/dev/null
 fi
 ufw allow from "$PEER" to any port 7946 proto tcp comment 'swarm gossip' >/dev/null
 ufw allow from "$PEER" to any port 7946 proto udp comment 'swarm gossip' >/dev/null

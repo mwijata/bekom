@@ -20,6 +20,7 @@ param(
     [string]$Distro = "Ubuntu",
     [string]$StackName = "bekom",
     [ValidateRange(1, 65535)][int]$Port = 8080,
+    [ValidateRange(1, 65535)][int]$HttpsPort = 8443,
     [string]$Registry = "",
     [string]$Tag = (Get-Date -Format "yyyyMMdd-HHmmss"),
     [string]$AdminPassword = "",
@@ -147,7 +148,7 @@ if ($Remove) {
         Start-Sleep -Seconds 3
         Write-Step "Removing volume and secrets"
         Invoke-Wsl @("docker", "volume", "rm", "${StackName}_db_data") -AllowFail
-        Invoke-Wsl @("docker", "secret", "rm", "bekom_db_password", "bekom_admin_password") -AllowFail
+        Invoke-Wsl @("docker", "secret", "rm", "bekom_db_password", "bekom_admin_password", "bekom_tls_cert", "bekom_tls_key") -AllowFail
     }
     Write-Host "Done." -ForegroundColor Green
     return
@@ -220,6 +221,35 @@ $adminPwGenerated = $false
 if (-not $AdminPassword) { $AdminPassword = New-RandomSecret 12; $adminPwGenerated = $true }
 $adminSecretCreated = New-SwarmSecretIfMissing "bekom_admin_password" $AdminPassword
 
+# Self-signed TLS certificate for nginx (TLS 1.3), generated inside WSL with openssl.
+# The script goes through a temp file to avoid Windows command-line quoting issues.
+$secretNames = (Invoke-Wsl @("docker", "secret", "ls", "--format", "{{.Name}}") -Capture) -split "`r?`n"
+if (-not (($secretNames -contains "bekom_tls_cert") -and ($secretNames -contains "bekom_tls_key"))) {
+    Write-Step "Generating self-signed TLS certificate (ECDSA P-256, valid 365 days)"
+    $tlsScript = @'
+set -e
+d=$(mktemp -d); chmod 700 "$d"; trap 'rm -rf "$d"' EXIT
+openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -days 365 \
+  -subj "/CN=bekom.local/O=BEKOM" \
+  -addext "subjectAltName=DNS:localhost,DNS:bekom.local,IP:127.0.0.1" \
+  -addext "basicConstraints=critical,CA:FALSE" \
+  -addext "keyUsage=critical,digitalSignature" \
+  -addext "extendedKeyUsage=serverAuth" \
+  -keyout "$d/key.pem" -out "$d/cert.pem" 2>/dev/null
+docker secret rm bekom_tls_cert bekom_tls_key >/dev/null 2>&1 || true
+docker secret create bekom_tls_cert "$d/cert.pem" >/dev/null
+docker secret create bekom_tls_key "$d/key.pem" >/dev/null
+mkdir -p "$1/tls" && install -m 644 "$d/cert.pem" "$1/tls/bekom.crt"
+'@
+    $tlsTmp = Join-Path $ProjectRoot (".tls-" + [guid]::NewGuid().ToString("N") + ".sh")
+    try {
+        [System.IO.File]::WriteAllText($tlsTmp, ($tlsScript -replace "`r", ""), (New-Object System.Text.UTF8Encoding($false)))
+        Invoke-Wsl @("sh", (ConvertTo-WslPath $tlsTmp), $wslRoot)
+    } finally {
+        Remove-Item $tlsTmp -Force -ErrorAction SilentlyContinue
+    }
+}
+
 # ---------------------------------------------------------------- deploy
 Write-Step "Deploying stack '$StackName'"
 $deployArgs = @(
@@ -228,6 +258,7 @@ $deployArgs = @(
     "BEKOM_FRONTEND_IMAGE=$frontendImage",
 	"BEKOM_FIREWALL_IMAGE=$firewallImage",
     "BEKOM_PORT=$Port",
+    "BEKOM_HTTPS_PORT=$HttpsPort",
     "docker", "stack", "deploy", "--prune", "-c", "$wslRoot/docker-stack.yml"
 )
 if ($Registry) { $deployArgs += "--with-registry-auth" } else { $deployArgs += @("--resolve-image", "never") }
@@ -250,11 +281,20 @@ while ($true) {
     Start-Sleep -Seconds 5
 }
 
-$url = "http://localhost:$Port"
+$url = "https://localhost:$HttpsPort"
+# Self-signed certificate: skip validation for this local health probe only.
+# TLS 1.3 from Windows PowerShell 5.1 needs Windows 11 / Server 2022.
+$tlsArgs = @{}
+if ($PSVersionTable.PSVersion.Major -ge 6) {
+    $tlsArgs.SkipCertificateCheck = $true
+} else {
+    [System.Net.ServicePointManager]::ServerCertificateValidationCallback = { $true }
+    [System.Net.ServicePointManager]::SecurityProtocol = [System.Net.SecurityProtocolType]::Tls13
+}
 $healthy = $false
 for ($i = 0; $i -lt 12 -and -not $healthy; $i++) {
     try {
-        $h = Invoke-RestMethod -Uri "$url/api/health" -TimeoutSec 5
+        $h = Invoke-RestMethod -Uri "$url/api/health" -TimeoutSec 5 @tlsArgs
         Write-Host "   health: status=$($h.status) db=$($h.db) app_host=$($h.app_host)"
         $healthy = ($h.db -eq "ok")
     } catch { }
