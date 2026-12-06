@@ -94,8 +94,19 @@ fs.suid_dumpable = 0
 fs.protected_hardlinks = 1
 fs.protected_symlinks = 1
 EOF
+# Two boot-time services overwrite these values after systemd-sysctl has applied them:
+#  - ufw applies /etc/ufw/sysctl.conf on start, which sets log_martians=0
+#  - apport (Ubuntu crash reporter) sets fs.suid_dumpable=2 on start
+if [[ -f /etc/ufw/sysctl.conf ]]; then
+    sed -i -E 's|^(net/ipv4/conf/(all\|default)/log_martians)=.*|\1=1|' /etc/ufw/sysctl.conf
+fi
+if systemctl list-unit-files apport.service >/dev/null 2>&1; then
+    systemctl disable --now apport.service >/dev/null 2>&1 || true
+    [[ -f /etc/default/apport ]] && sed -i 's/^enabled=1/enabled=0/' /etc/default/apport
+    echo "   apport (crash reporter) disabled: core dumps of setuid programs stay off"
+fi
 sysctl -e -q -p /etc/sysctl.d/60-bekom-hardening.conf   # -e: skip keys this kernel lacks (e.g. IPv6 off)
-echo "   applied $(grep -c '=' /etc/sysctl.d/60-bekom-hardening.conf) settings from /etc/sysctl.d/60-bekom-hardening.conf"
+echo "   applied $(grep -c '=' /etc/sysctl.d/60-bekom-hardening.conf) settings from /etc/sysctl.d/60-bekom-hardening.conf (persist across reboots)"
 
 # ---------------------------------------------------------------- 4. Docker daemon
 step "Docker daemon: no-new-privileges + log rotation"
